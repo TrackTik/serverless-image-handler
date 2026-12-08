@@ -5,6 +5,7 @@ import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { createHmac } from "crypto";
 
 import {
+  ALLOWED_IMAGE_EXTENSIONS,
   ContentTypes,
   DefaultImageRequest,
   Headers,
@@ -16,6 +17,7 @@ import {
   RequestTypes,
   StatusCodes,
   HEADER_DENY_LIST,
+  SVG_SNIFF_BYTES,
 } from "./lib";
 import { SecretProvider } from "./secret-provider";
 import { ThumborMapper } from "./thumbor-mapper";
@@ -36,6 +38,8 @@ type OriginalImageInfo = Partial<{
 
 export class ImageRequest {
   private static readonly DEFAULT_EFFORT = 4;
+  private static readonly IMAGE_NOT_FOUND_MESSAGE =
+    "The image does not exist or the request may not be base64 encoded properly.";
 
   constructor(private readonly s3Client: S3Client, private readonly secretProvider: SecretProvider) {}
 
@@ -114,6 +118,9 @@ export class ImageRequest {
       imageRequestInfo.key = this.parseImageKey(event, imageRequestInfo.requestType, imageRequestInfo.bucket);
       imageRequestInfo.edits = this.parseImageEdits(event, imageRequestInfo.requestType);
       imageRequestInfo.edits = this.parseQueryParamEdits(event, imageRequestInfo.edits);
+      if (imageRequestInfo.edits?.overlayWith) {
+        this.validateImageKey(imageRequestInfo.edits.overlayWith.key);
+      }
 
       const originalImage = await this.getOriginalImage(imageRequestInfo.bucket, imageRequestInfo.key);
       imageRequestInfo = { ...imageRequestInfo, ...originalImage };
@@ -137,7 +144,7 @@ export class ImageRequest {
        */
       if (
         imageRequestInfo.contentType !== ContentTypes.SVG ||
-        imageRequestInfo.edits.toFormat ||
+        imageRequestInfo.edits?.toFormat ||
         imageRequestInfo.outputFormat
       ) {
         this.determineOutputFormat(imageRequestInfo, event);
@@ -171,21 +178,10 @@ export class ImageRequest {
         originalImage = await this.s3Client.send(new GetObjectCommand(imageLocation));
       } catch (error) {
         console.error(error);
-        throw new ImageHandlerError(
-          StatusCodes.NOT_FOUND,
-          "NoSuchKey",
-          `The image ${key} does not exist or the request may not be base64 encoded properly.`
-        );
+        throw new ImageHandlerError(StatusCodes.NOT_FOUND, "NoSuchKey", ImageRequest.IMAGE_NOT_FOUND_MESSAGE);
       }
       const imageBuffer = Buffer.from(await originalImage.Body.transformToByteArray());
-      // Infer from hex headers if provided content type is not supported
-      if (originalImage.ContentType) {
-        result.contentType = Object.values(ContentTypes).includes(originalImage.ContentType)
-          ? originalImage.ContentType
-          : this.inferImageType(imageBuffer);
-      } else {
-        result.contentType = "image";
-      }
+      result.contentType = this.resolveImageContentType(imageBuffer, originalImage.ContentType, key);
 
       if (originalImage.Expires) {
         result.expires = new Date(originalImage.Expires).toUTCString();
@@ -208,6 +204,70 @@ export class ImageRequest {
         "Image could not be retrieved from S3."
       );
     }
+  }
+
+  /**
+   * Resolves the content type of an object from S3 and rejects objects that are not images.
+   * @param imageBuffer The object content.
+   * @param s3ContentType The ContentType that S3 returned for the object.
+   * @param key The key of the object.
+   * @returns A content type from ContentTypes.
+   */
+  public resolveImageContentType(imageBuffer: Buffer, s3ContentType: string | undefined, key: string): ContentTypes {
+    // The bytes decide the type. The S3 ContentType alone is never trusted.
+    const inferred = this.inferImageType(imageBuffer);
+    if (inferred) return inferred;
+
+    const normalized = (s3ContentType ?? "").split(";")[0].trim().toLowerCase();
+    const svgS3Types = [ContentTypes.SVG, "application/octet-stream", "binary/octet-stream", ""];
+    if (key.toLowerCase().endsWith(".svg") && svgS3Types.includes(normalized) && this.isSvg(imageBuffer)) {
+      return ContentTypes.SVG;
+    }
+
+    console.warn("NotAnImage: the object is not a supported image.", { key, contentType: s3ContentType });
+    throw new ImageHandlerError(StatusCodes.NOT_FOUND, "NoSuchKey", ImageRequest.IMAGE_NOT_FOUND_MESSAGE);
+  }
+
+  /**
+   * Checks if the start of a buffer is an SVG document.
+   * @param imageBuffer The object content.
+   * @returns True if an <svg> element occurs before any <html> or <script> element.
+   */
+  private isSvg(imageBuffer: Buffer): boolean {
+    // Remove XML comments (also a comment that the sniff window cuts off) so that a commented <svg> does not match.
+    const head = imageBuffer
+      .subarray(0, SVG_SNIFF_BYTES)
+      .toString("utf8")
+      .replace(/<!--[\s\S]*?(-->|$)/g, "");
+    const svgMatch = /<svg[\s>/:]/i.exec(head);
+    if (!svgMatch) return false;
+    return !/<html|<script/i.test(head.slice(0, svgMatch.index));
+  }
+
+  /**
+   * Validates an S3 key of an image.
+   * @param key The key to validate.
+   * @returns The key.
+   */
+  public validateImageKey(key: unknown): string {
+    const extension = typeof key === "string" ? /\.([a-z0-9]+)$/i.exec(key)?.[1].toLowerCase() : undefined;
+    const isValid =
+      typeof key === "string" &&
+      key.trim() !== "" &&
+      // eslint-disable-next-line no-control-regex
+      !/[\x00-\x1f\x7f]/.test(key) &&
+      !key.startsWith("/") &&
+      !key.split("/").includes("..") &&
+      (ALLOWED_IMAGE_EXTENSIONS as readonly string[]).includes(extension);
+
+    if (!isValid) {
+      throw new ImageHandlerError(
+        StatusCodes.BAD_REQUEST,
+        "ImageKey::InvalidKey",
+        "The image key is not valid. Please provide the key of a supported image file (jpg/jpeg/jfif, png, tiff/tif, webp, svg, gif, avif)."
+      );
+    }
+    return key;
   }
 
   /**
@@ -326,7 +386,7 @@ export class ImageRequest {
           "The image you specified could not be found. Please check your request syntax as well as the bucket you specified to ensure it exists."
         );
       }
-      return key;
+      return this.validateImageKey(key);
     }
 
     if (requestType === RequestTypes.THUMBOR || requestType === RequestTypes.CUSTOM) {
@@ -347,7 +407,7 @@ export class ImageRequest {
         }
       }
 
-      return decodeURIComponent(
+      const key = decodeURIComponent(
         path
           .replace(/\/\d+x\d+:\d+x\d+(?=\/)/g, "")
           .replace(/\/\d+x\d+(?=\/)/g, "")
@@ -358,6 +418,7 @@ export class ImageRequest {
           .replace(/^\/+/g, "")
           .replace(/^\/+/, "")
       );
+      return this.validateImageKey(key);
     }
 
     // Return an error for all other conditions
@@ -378,7 +439,7 @@ export class ImageRequest {
     const { path } = event;
     const matchDefault = /^(\/?)([0-9a-zA-Z+/]{4})*(([0-9a-zA-Z+/]{2}==)|([0-9a-zA-Z+/]{3}=))?$/;
     const matchThumbor1 = /^(\/?)((fit-in)?|(filters:.+\(.?\))?|(unsafe)?)/i;
-    const matchThumbor3 = /.*(\.jpg$|\.jpeg$|.\.png$|\.webp$|\.tiff$|\.tif$|\.svg$|\.gif$|\.avif$)/i; // NOSONAR
+    const matchThumbor3 = /.*(\.jpg$|\.jpeg$|.\.png$|\.webp$|\.tiff$|\.tif$|\.svg$|\.gif$|\.avif$|\.jfif$)/i; // NOSONAR
     const { REWRITE_MATCH_PATTERN, REWRITE_SUBSTITUTION } = process.env;
     const definedEnvironmentVariables =
       REWRITE_MATCH_PATTERN !== "" &&
@@ -413,7 +474,7 @@ export class ImageRequest {
       throw new ImageHandlerError(
         StatusCodes.BAD_REQUEST,
         "RequestTypeError",
-        "The type of request you are making could not be processed. Please ensure that your original image is of a supported file type (jpg/jpeg, png, tiff/tif, webp, svg, gif, avif) and that your image request is provided in the correct syntax. Refer to the documentation for additional guidance on forming image requests."
+        "The type of request you are making could not be processed. Please ensure that your original image is of a supported file type (jpg/jpeg/jfif, png, tiff/tif, webp, svg, gif, avif) and that your image request is provided in the correct syntax. Refer to the documentation for additional guidance on forming image requests."
       );
     }
   }
@@ -486,14 +547,13 @@ export class ImageRequest {
   }
 
   /**
-   * Return the output format depending on first four hex values of an image file.
+   * Return the content type depending on the magic bytes at the start of an image file.
    * @param imageBuffer Image buffer.
-   * @returns The output format.
+   * @returns The content type, or null if the bytes are not a known image signature.
    */
-  public inferImageType(imageBuffer: Buffer): string {
-    const imageSignatures: { [key: string]: string } = {
+  public inferImageType(imageBuffer: Buffer): ContentTypes | null {
+    const imageSignatures: { [key: string]: ContentTypes } = {
       "89504E47": ContentTypes.PNG,
-      "52494646": ContentTypes.WEBP,
       "49492A00": ContentTypes.TIFF,
       "4D4D002A": ContentTypes.TIFF,
       "47494638": ContentTypes.GIF,
@@ -502,23 +562,23 @@ export class ImageRequest {
     if (imageSignatures[imageSignature]) {
       return imageSignatures[imageSignature];
     }
-    if (imageBuffer.subarray(0, 2).toString("hex").toUpperCase() === "FFD8") {
+    // RIFF is also the container of WAV and AVI files, so WebP needs "WEBP" at offset 8
+    if (
+      imageBuffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+      imageBuffer.subarray(8, 12).toString("ascii") === "WEBP"
+    ) {
+      return ContentTypes.WEBP;
+    }
+    if (imageBuffer.subarray(0, 3).toString("hex").toUpperCase() === "FFD8FF") {
       return ContentTypes.JPEG;
     }
-    if (imageBuffer.subarray(4, 12).toString("hex").toUpperCase() === "6674797061766966") {
-      // FTYPAVIF (File Type AVIF)
+    // FTYP followed by the AVIF brand "avif" (still image) or "avis" (image sequence)
+    const avifBrand = imageBuffer.subarray(4, 12).toString("ascii");
+    if (avifBrand === "ftypavif" || avifBrand === "ftypavis") {
       return ContentTypes.AVIF;
     }
-    // SVG does not have an imageSignature we can use here, would require parsing the XML to some degree
-    // throw new ImageHandlerError(
-    //   StatusCodes.INTERNAL_SERVER_ERROR,
-    //   "RequestTypeError",
-    //   "The file does not have an extension and the file type could not be inferred. Please ensure that your original image is of a supported file type (jpg/jpeg, png, tiff, webp, gif, avif). Inferring the image type from hex headers is not available for SVG images. Refer to the documentation for additional guidance on forming image requests."
-    // );
-    // We have been uploading files for years setting up the content-type as application/octet-stream
-    // until we fix them, let's return a generic `image` instead of throwing an exception because some
-    // files doesn't match the validation implemented in this method.
-    return "image";
+    // SVG has no signature, see isSvg. Other content is not an image.
+    return null;
   }
 
   /**

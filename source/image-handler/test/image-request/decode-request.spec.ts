@@ -87,10 +87,11 @@ describe("decodeRequest", () => {
     const baseRequest = {
       bucket: "validBucket",
       requestType: "Default",
-      key: "validKey",
+      key: "validKey.jpg",
     };
     const path = `/${Buffer.from(JSON.stringify(baseRequest)).toString("base64")}`;
-    const mockImage = Buffer.from("SampleImageContent\n");
+    // JPEG magic bytes (FF D8 FF) followed by sample content
+    const mockImage = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("SampleImageContent\n")]);
     // Mock for SdkStream body
     const mockImageBody = {
       transformToByteArray: async () => new Uint8Array(mockImage),
@@ -157,7 +158,7 @@ describe("decodeRequest", () => {
       // Assert
       expect(mockS3Commands.getObject).toHaveBeenCalledWith({
         Bucket: "validBucket",
-        Key: "validKey",
+        Key: "validKey.jpg",
       });
 
       expect(imageRequestInfo.originalImage).toEqual(mockImage);
@@ -185,7 +186,7 @@ describe("decodeRequest", () => {
       const imageRequestInfo = await imageRequest.setup(event);
       expect(mockS3Commands.getObject).toHaveBeenCalledWith({
         Bucket: "validBucket",
-        Key: "validKey",
+        Key: "validKey.jpg",
       });
       expect(imageRequestInfo.originalImage).toEqual(mockImage);
     });

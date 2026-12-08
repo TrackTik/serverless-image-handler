@@ -87,3 +87,23 @@ export const HEADER_DENY_LIST = [
   /^cross-origin-.*$/i,
   /^content-.*$/i,
 ];
+
+// File extensions that the image handler accepts in an S3 key (compared in lower case).
+export const ALLOWED_IMAGE_EXTENSIONS = [
+  "jpg",
+  "jpeg",
+  "jfif",
+  "png",
+  "gif",
+  "webp",
+  "tif",
+  "tiff",
+  "svg",
+  "avif",
+] as const;
+
+// Content-Security-Policy for SVG responses: no scripts, no external loads, sandboxed document.
+export const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+// Number of bytes read from the start of an object to detect SVG content.
+export const SVG_SNIFF_BYTES = 8192;

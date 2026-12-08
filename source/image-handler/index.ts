@@ -15,6 +15,7 @@ import { isNullOrWhiteSpace } from "../solution-utils/helpers";
 import { ImageHandler } from "./image-handler";
 import { ImageRequest } from "./image-request";
 import {
+  ContentTypes,
   Headers,
   ImageHandlerError,
   ImageHandlerEvent,
@@ -24,6 +25,7 @@ import {
   S3HeadObjectResult,
   RequestTypes,
   StatusCodes,
+  SVG_CONTENT_SECURITY_POLICY,
 } from "./lib";
 import { SecretProvider } from "./secret-provider";
 // eslint-disable-next-line import/no-unresolved
@@ -142,6 +144,11 @@ async function handleRequest(event: ImageHandlerEvent): Promise<ImageHandlerExec
     headers["Content-Type"] = imageRequestInfo.contentType;
     headers["Expires"] = imageRequestInfo.expires;
     headers["Last-Modified"] = imageRequestInfo.lastModified;
+    // Security headers are set last, so that request headers cannot change them.
+    headers["X-Content-Type-Options"] = "nosniff";
+    if (imageRequestInfo.contentType === ContentTypes.SVG) {
+      headers["Content-Security-Policy"] = SVG_CONTENT_SECURITY_POLICY;
+    }
 
     return {
       statusCode: StatusCodes.OK,

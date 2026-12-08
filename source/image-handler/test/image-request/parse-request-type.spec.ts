@@ -81,6 +81,7 @@ describe("parseRequestType", () => {
     { value: ".tif" },
     { value: ".svg" },
     { value: ".avif" },
+    { value: ".jfif" },
   ])("Should pass if get a request with supported image extension: $value", ({ value }) => {
     process.env = {};
 

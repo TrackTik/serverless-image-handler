@@ -5,7 +5,13 @@ import fs from "fs";
 import { mockS3Commands, mockContext } from "./mock";
 
 import { handler } from "../index";
-import { ImageHandlerError, ImageHandlerEvent, S3GetObjectEvent, StatusCodes } from "../lib";
+import {
+  ImageHandlerError,
+  ImageHandlerEvent,
+  ImageHandlerExecutionResult,
+  S3GetObjectEvent,
+  StatusCodes,
+} from "../lib";
 // eslint-disable-next-line import/no-unresolved
 import { Context } from "aws-lambda";
 
@@ -15,7 +21,8 @@ describe("index", () => {
   const OLD_ENV = process.env;
 
   // Mock for SdkStream body
-  const mockImage = Buffer.from("SampleImageContent\n");
+  // JPEG magic bytes (FF D8 FF) followed by sample content
+  const mockImage = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("SampleImageContent\n")]);
   const mockImageBody = {
     transformToByteArray: async () => new Uint8Array(mockImage),
     transformToString: async (encoding) => mockImage.toString(encoding || "utf-8"),
@@ -32,6 +39,7 @@ describe("index", () => {
     "Access-Control-Allow-Methods": "GET",
     "Content-Type": "image/jpeg",
     StatusCode: "200",
+    "X-Content-Type-Options": "nosniff",
   };
 
   beforeEach(() => {
@@ -66,6 +74,7 @@ describe("index", () => {
         Expires: undefined,
         "Cache-Control": "max-age=31536000,public",
         "Last-Modified": undefined,
+        "X-Content-Type-Options": "nosniff",
       },
       body: mockImage.toString("base64"),
     };
@@ -116,6 +125,7 @@ describe("index", () => {
         "Access-Control-Allow-Methods": "GET",
         "Content-Type": "image/jpeg",
         StatusCode: "200",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   });
@@ -189,6 +199,7 @@ describe("index", () => {
         Expires: undefined,
         "Cache-Control": "max-age=31536000,public",
         "Last-Modified": undefined,
+        "X-Content-Type-Options": "nosniff",
         "Custom-Header": "CustomValue",
       },
       body: mockImage.toString("base64"),
@@ -227,6 +238,7 @@ describe("index", () => {
         Expires: undefined,
         "Cache-Control": "max-age=31536000,public",
         "Last-Modified": undefined,
+        "X-Content-Type-Options": "nosniff",
       },
       body: mockImage.toString("base64"),
     };
@@ -261,7 +273,7 @@ describe("index", () => {
       body: JSON.stringify({
         status: StatusCodes.NOT_FOUND,
         code: "NoSuchKey",
-        message: `The image test.jpg does not exist or the request may not be base64 encoded properly.`,
+        message: "The image does not exist or the request may not be base64 encoded properly.",
       }),
     };
 
@@ -485,7 +497,7 @@ describe("index", () => {
       body: JSON.stringify({
         status: StatusCodes.NOT_FOUND,
         code: "NoSuchKey",
-        message: `The image test.jpg does not exist or the request may not be base64 encoded properly.`,
+        message: "The image does not exist or the request may not be base64 encoded properly.",
       }),
     };
 
@@ -528,7 +540,7 @@ describe("index", () => {
       body: JSON.stringify({
         status: StatusCodes.NOT_FOUND,
         code: "NoSuchKey",
-        message: `The image test.jpg does not exist or the request may not be base64 encoded properly.`,
+        message: "The image does not exist or the request may not be base64 encoded properly.",
       }),
     };
 
@@ -567,7 +579,7 @@ describe("index", () => {
       body: JSON.stringify({
         status: StatusCodes.NOT_FOUND,
         code: "NoSuchKey",
-        message: `The image test.jpg does not exist or the request may not be base64 encoded properly.`,
+        message: "The image does not exist or the request may not be base64 encoded properly.",
       }),
     };
 
@@ -609,7 +621,7 @@ describe("index", () => {
       body: JSON.stringify({
         status: StatusCodes.NOT_FOUND,
         code: "NoSuchKey",
-        message: `The image test.jpg does not exist or the request may not be base64 encoded properly.`,
+        message: "The image does not exist or the request may not be base64 encoded properly.",
       }),
     };
 
@@ -728,6 +740,207 @@ describe("index", () => {
 
     // Assert
     writeGetObjectAssertion(event, expect.stringMatching(/^max-age=[0-5],public$/));
+  });
+
+  describe("key and content validation", () => {
+    const encode = (request: object) => Buffer.from(JSON.stringify(request)).toString("base64");
+    const errorHeaders = {
+      "Access-Control-Allow-Methods": "GET",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Access-Control-Allow-Credentials": "true",
+      "Content-Type": "application/json",
+    };
+
+    it.each([
+      { name: "an empty key", request: { key: "" } },
+      { name: "an empty key with a bucket", request: { bucket: "source-bucket", key: "" } },
+      { name: "a CSV key", request: { bucket: "source-bucket", key: "a/report.csv" } },
+      { name: "a PDF key with no edits", request: { bucket: "source-bucket", key: "a/doc.pdf" } },
+    ])("should return 400 and not call S3 for $name", async ({ request }) => {
+      // Act
+      const result = await handler({ path: `/${encode(request)}` });
+
+      // Assert
+      expect(mockS3Commands.getObject).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        statusCode: StatusCodes.BAD_REQUEST,
+        isBase64Encoded: false,
+        headers: errorHeaders,
+        body: JSON.stringify({
+          status: StatusCodes.BAD_REQUEST,
+          code: "ImageKey::InvalidKey",
+          message:
+            "The image key is not valid. Please provide the key of a supported image file (jpg/jpeg/jfif, png, tiff/tif, webp, svg, gif, avif).",
+        }),
+      });
+    });
+
+    it("should return the fallback image with 400 for a CSV key if the default fallback image is enabled", async () => {
+      // Arrange
+      process.env.ENABLE_DEFAULT_FALLBACK_IMAGE = "Yes";
+      process.env.DEFAULT_FALLBACK_IMAGE_BUCKET = "fallback-image-bucket";
+      process.env.DEFAULT_FALLBACK_IMAGE_KEY = "fallback-image.png";
+      mockS3Commands.getObject.mockResolvedValueOnce({ Body: mockFallbackImage, ContentType: "image/png" });
+
+      // Act
+      const result = await handler({ path: `/${encode({ bucket: "source-bucket", key: "a/report.csv" })}` });
+
+      // Assert
+      expect(mockS3Commands.getObject).toHaveBeenCalledTimes(1);
+      expect(mockS3Commands.getObject).toHaveBeenCalledWith({
+        Bucket: "fallback-image-bucket",
+        Key: "fallback-image.png",
+      });
+      expect(result).toMatchObject({
+        statusCode: StatusCodes.BAD_REQUEST,
+        body: mockFallbackImageBuffer.toString("base64"),
+      });
+    });
+
+    it("should return 404 for CSV content behind a .png key", async () => {
+      // Arrange
+      const csv = Buffer.from("id,name\n1,Jane\n");
+      mockS3Commands.getObject.mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => new Uint8Array(csv) },
+        ContentType: "text/csv",
+      });
+
+      // Act
+      const result = await handler({ path: `/${encode({ bucket: "source-bucket", key: "a/report.png" })}` });
+
+      // Assert
+      expect(result).toEqual({
+        statusCode: StatusCodes.NOT_FOUND,
+        isBase64Encoded: false,
+        headers: errorHeaders,
+        body: JSON.stringify({
+          status: StatusCodes.NOT_FOUND,
+          code: "NoSuchKey",
+          message: "The image does not exist or the request may not be base64 encoded properly.",
+        }),
+      });
+    });
+
+    it("should return a valid JPEG with no edits as image/jpeg", async () => {
+      // Arrange
+      const jpeg = fs.readFileSync("./test/image/1x1.jpg");
+      mockS3Commands.getObject.mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => new Uint8Array(jpeg) },
+        ContentType: "application/octet-stream",
+      });
+
+      // Act
+      const result = await handler({ path: `/${encode({ bucket: "source-bucket", key: "a/logo.jpg" })}` });
+
+      // Assert
+      expect(mockS3Commands.getObject).toHaveBeenCalledWith({ Bucket: "source-bucket", Key: "a/logo.jpg" });
+      expect(result).toMatchObject({
+        statusCode: StatusCodes.OK,
+        isBase64Encoded: true,
+        headers: expect.objectContaining({ "Content-Type": "image/jpeg" }),
+        body: jpeg.toString("base64"),
+      });
+    });
+
+    it("should return 400 and not call S3 for a key with a NUL character", async () => {
+      // Act
+      const result = await handler({ path: `/${encode({ bucket: "source-bucket", key: "a.csv\u0000.png" })}` });
+
+      // Assert
+      expect(mockS3Commands.getObject).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ statusCode: StatusCodes.BAD_REQUEST });
+    });
+
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
+    const svgCsp = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    const mockObject = (body: Buffer, contentType?: string) =>
+      mockS3Commands.getObject.mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => new Uint8Array(body) },
+        ContentType: contentType,
+      });
+    const request = async (body: object) =>
+      (await handler({ path: `/${encode(body)}` })) as ImageHandlerExecutionResult;
+
+    it.each(["application/octet-stream", "image/svg+xml"])(
+      "should return an SVG with no edits (S3 type %s) as image/svg+xml with security headers",
+      async (contentType) => {
+        // Arrange
+        mockObject(svg, contentType);
+
+        // Act
+        const result = await request({ bucket: "source-bucket", key: "a/logo.svg" });
+
+        // Assert
+        expect(result).toMatchObject({
+          statusCode: StatusCodes.OK,
+          isBase64Encoded: true,
+          body: svg.toString("base64"),
+        });
+        expect(result.headers).toMatchObject({
+          "Content-Type": "image/svg+xml",
+          "Content-Security-Policy": svgCsp,
+          "X-Content-Type-Options": "nosniff",
+        });
+      }
+    );
+
+    it("should not let request headers override the security headers", async () => {
+      // Arrange
+      mockObject(svg, "image/svg+xml");
+      const body = {
+        bucket: "source-bucket",
+        key: "a/logo.svg",
+        headers: { "Content-Security-Policy": "default-src *", "X-Content-Type-Options": "none" },
+      };
+
+      // Act
+      const result = await request(body);
+
+      // Assert
+      expect(result.statusCode).toEqual(StatusCodes.OK);
+      expect(result.headers["Content-Security-Policy"]).toEqual(svgCsp);
+      expect(result.headers["X-Content-Type-Options"]).toEqual("nosniff");
+    });
+
+    it("should not set a Content-Security-Policy on a raster image", async () => {
+      // Arrange
+      mockObject(fs.readFileSync("./test/image/1x1.jpg"), "image/jpeg");
+
+      // Act
+      const result = await request({ bucket: "source-bucket", key: "a/logo.jpg" });
+
+      // Assert
+      expect(result.headers["X-Content-Type-Options"]).toEqual("nosniff");
+      expect(result.headers["Content-Security-Policy"]).toBeUndefined();
+    });
+
+    it.each([
+      ["a CSV body behind a .png key with S3 type image/png", "a/report.png", Buffer.from("a,b\n1,2\n"), "image/png"],
+      ["an SVG body behind a .png key with S3 type image/svg+xml", "a/logo.png", svg, "image/svg+xml"],
+    ])("should return 404 for %s", async (_name, key, body, contentType) => {
+      // Arrange
+      mockObject(body as Buffer, contentType as string);
+
+      // Act
+      const result = await request({ bucket: "source-bucket", key });
+
+      // Assert
+      expect(result.statusCode).toEqual(StatusCodes.NOT_FOUND);
+      expect(JSON.parse(result.body as string).code).toEqual("NoSuchKey");
+    });
+
+    it("should return JPEG bytes behind a .jpg key with S3 type image/png as image/jpeg", async () => {
+      // Arrange
+      const jpeg = fs.readFileSync("./test/image/1x1.jpg");
+      mockObject(jpeg, "image/png");
+
+      // Act
+      const result = await request({ bucket: "source-bucket", key: "a/logo.jpg" });
+
+      // Assert
+      expect(result.statusCode).toEqual(StatusCodes.OK);
+      expect(result.headers["Content-Type"]).toEqual("image/jpeg");
+    });
   });
 
   function setupObjectLambdaB64EncodedTest(eventObject: Object): S3GetObjectEvent {

@@ -19,13 +19,13 @@ describe("inferImageType", () => {
     { value: "FFD8FFEE", type: "image/jpeg" },
     { value: "FFD8FFE1", type: "image/jpeg" },
     { value: "FFD8FFE2", type: "image/jpeg" },
-    { value: "FFD8XXXX", type: "image/jpeg" },
     { value: "89504E47", type: "image/png" },
-    { value: "52494646", type: "image/webp" },
+    { value: "524946460000000057454250", type: "image/webp" },
     { value: "49492A00", type: "image/tiff" },
     { value: "4D4D002A", type: "image/tiff" },
     { value: "47494638", type: "image/gif" },
     { value: "000000006674797061766966", type: "image/avif" },
+    { value: "000000006674797061766973", type: "image/avif" },
   ])('Should pass if it returns "$type" for a magic number of $value', ({ value, type }) => {
     const byteValues = value.match(/.{1,2}/g).map((x) => parseInt(x, 16));
     const imageBuffer = Buffer.from(byteValues.concat(new Array(8).fill(0x00)));
@@ -38,13 +38,21 @@ describe("inferImageType", () => {
     expect(result).toEqual(type);
   });
 
-  it('Should pass if it returns "image" for an un-know number', () => {
+  test.each([
+    { name: "an unknown number", value: "00000000000000" },
+    { name: "FFD8 without the third JPEG byte", value: "FFD800000000" },
+    { name: "a RIFF WAVE file", value: "524946460000000057415645" },
+    { name: "a RIFF AVI file", value: "524946460000000041564920" },
+    { name: "a PDF file", value: "255044462D312E34" },
+  ])("Should return null for $name", ({ value }) => {
     // Arrange
-    const imageBuffer = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const imageBuffer = Buffer.from(value, "hex");
 
     // Act
     const imageRequest = new ImageRequest(s3Client, secretProvider);
     const result = imageRequest.inferImageType(imageBuffer);
-    expect(result).toEqual("image");
+
+    // Assert
+    expect(result).toBeNull();
   });
 });

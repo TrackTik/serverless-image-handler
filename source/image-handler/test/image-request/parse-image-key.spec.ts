@@ -343,4 +343,61 @@ describe("parseImageKey", () => {
       });
     }
   });
+
+  describe("key validation", () => {
+    const encode = (request: object) => `/${Buffer.from(JSON.stringify(request)).toString("base64")}`;
+
+    it.each([
+      { name: "an empty request", request: {} },
+      { name: "an empty key", request: { key: "" } },
+      { name: "a whitespace key", request: { key: "   " } },
+      { name: "a number key", request: { key: 123 } },
+      { name: "a CSV key", request: { key: "a/report.csv" } },
+      { name: "a PDF key with no edits", request: { key: "a/doc.pdf" } },
+      { name: "a key with a .. segment", request: { key: "a/../b.png" } },
+      { name: "a key with a leading slash", request: { key: "/a/b.png" } },
+      { name: "a key with no extension", request: { key: "a/b" } },
+      { name: "a key with a second extension that is not an image", request: { key: "x.png.csv" } },
+      { name: "a key with a trailing slash", request: { key: "a.png/" } },
+      { name: "a key with a trailing dot", request: { key: "x.csv." } },
+      { name: "a key with a trailing space", request: { key: "x.csv " } },
+      { name: "a key with a NUL character", request: { key: "a.csv\u0000.png" } },
+      { name: "a key with a newline", request: { key: "a\nb.png" } },
+      { name: "a key with a DEL character", request: { key: "a\u007fb.png" } },
+    ])("Should throw a 400 error for $name in the default request format", ({ request }) => {
+      const imageRequest = new ImageRequest(s3Client, secretProvider);
+      expect(() => imageRequest.parseImageKey({ path: encode(request) }, RequestTypes.DEFAULT)).toThrow(
+        expect.objectContaining({ status: StatusCodes.BAD_REQUEST })
+      );
+    });
+
+    it("Should throw an InvalidKey error that does not echo the key", () => {
+      const imageRequest = new ImageRequest(s3Client, secretProvider);
+      expect(() => imageRequest.parseImageKey({ path: encode({ key: "a/report.csv" }) }, RequestTypes.DEFAULT)).toThrow(
+        expect.objectContaining({
+          status: StatusCodes.BAD_REQUEST,
+          code: "ImageKey::InvalidKey",
+          message: expect.not.stringContaining("report"),
+        })
+      );
+    });
+
+    it.each(["a/b.png", "A.PNG", "IMG.JPG", "x..y.png", "a/b.jfif", "a/b.avif"])(
+      "Should accept the key %j in the default request format",
+      (key) => {
+        const imageRequest = new ImageRequest(s3Client, secretProvider);
+        expect(imageRequest.parseImageKey({ path: encode({ key }) }, RequestTypes.DEFAULT)).toEqual(key);
+      }
+    );
+
+    it.each(["/a/%2e%2e/b.png", "/a/%2E%2E/b.png", "/a/../b.png", "/%2Fa/b.png", "/a/b%00.png"])(
+      "Should throw a 400 error for the thumbor path %s",
+      (path) => {
+        const imageRequest = new ImageRequest(s3Client, secretProvider);
+        expect(() => imageRequest.parseImageKey({ path }, RequestTypes.THUMBOR)).toThrow(
+          expect.objectContaining({ status: StatusCodes.BAD_REQUEST, code: "ImageKey::InvalidKey" })
+        );
+      }
+    );
+  });
 });
