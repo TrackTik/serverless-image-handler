@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.3] - 2026-12-08
+
+### Security
+
+- Reject image keys that are empty, start with `/`, contain a `..` segment or a control character, or do not end in an image extension (jpg, jpeg, jfif, png, gif, webp, tif, tiff, svg, avif). The check also applies to `overlayWith` keys.
+- Return 404 `NoSuchKey` for S3 objects that are not images. The magic bytes decide the content type. An SVG is accepted only for a `.svg` key with an S3 type of `image/svg+xml`, `application/octet-stream`, `binary/octet-stream` or none. The S3 type alone is never trusted.
+- Add `X-Content-Type-Options: nosniff` to every image response, and a sandbox `Content-Security-Policy` to every SVG response.
+- Accept `.jfif` in Thumbor requests.
+- Fix a 500 error for an SVG request with no edits.
+- Remove the key from the 404 error message.
+
 ## [8.0.2] - 2026-01-07
 
 ### Security
